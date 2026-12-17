@@ -1,8 +1,10 @@
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { request, setup, organizer, publishedEvent, buy, paystackWebhook } = require('./helpers');
+const { request, setup, organizer, publishedEvent, buy, paystackWebhook, signedWebhook } = require('./helpers');
 const { startTestDB, clearTestDB, stopTestDB, atomicUpdates } = require('./testdb');
-const { releaseExpiredHolds } = require('../src/services/orders');
+const { logger } = require('../src/logger');
+const { releaseExpiredHolds, retryRefunds } = require('../src/services/orders');
+const { createPaystack } = require('../src/services/paystack');
 const { Order, Ticket } = require('../src/models');
 
 let ctx;
@@ -28,6 +30,17 @@ test('ordering holds the seats and returns a Paystack checkout link', async () =
   assert.match(res.body.order.checkoutUrl, /^https:\/\/checkout\.paystack\.com\/th_/);
   assert.ok(new Date(res.body.order.holdExpiresAt) > new Date());
   assert.equal(await available('Regular'), 7);
+});
+
+test('the link Paystack sends the buyer back to opens their order', async () => {
+  const { order } = (await buy(ctx.app, ctx.event, 'Regular', 2, 'Chidi+lagos@example.com')).body;
+  await paystackWebhook(ctx.app, order);
+  const { body } = ctx.api.calls.find((c) => c.url.endsWith('/transaction/initialize'));
+  // Paystack adds its own parameters to the link.
+  const back = new URL(`${body.callback_url}&trxref=${order.reference}&reference=${order.reference}`);
+  const view = await request(ctx.app).get(back.pathname + back.search);
+  assert.equal(view.status, 200);
+  assert.equal(view.body.order.tickets.length, 2);
 });
 
 test('a paid webhook confirms the order and issues one ticket per seat', async () => {
@@ -127,6 +140,63 @@ test('a late payment for a sold-out tier is refunded instead of overselling', as
   assert.equal((await Order.findOne({ reference: order.reference })).status, 'refund_due');
   assert.ok(ctx.api.calls.some((c) => c.url.endsWith('/refund') && c.body.transaction === order.reference));
   assert.equal(await Ticket.countDocuments(), 0);
+});
+
+/** An order paid after its hold expired, when the tier had already sold out. */
+async function latePaymentForSoldOutTier() {
+  const { order } = (await buy(ctx.app, ctx.event, 'Regular', 2)).body;
+  await Order.updateOne({ reference: order.reference }, { $set: { holdExpiresAt: new Date(0) } });
+  await releaseExpiredHolds();
+  for (let i = 0; i < 3; i += 1) await buy(ctx.app, ctx.event, 'Regular', i < 2 ? 4 : 2, `other${i}@example.com`);
+  const hook = await paystackWebhook(ctx.app, order);
+  assert.equal(hook.body.outcome, 'refund_due');
+  return () => Order.findOne({ reference: order.reference });
+}
+const refundCalls = () => ctx.api.calls.filter((c) => c.url.endsWith('/refund')).length;
+const inMinutes = (m) => new Date(Date.now() + m * 60000);
+const paystackClient = () => createPaystack({ secretKey: 'sk_test_tickethub', fetch: ctx.api.fetch });
+
+test('a refund that fails is logged and retried until Paystack accepts it, then never sent again', async (t) => {
+  const logged = t.mock.method(logger, 'error', () => {});
+  ctx.api.setRefundError('Service unavailable');
+  const order = await latePaymentForSoldOutTier();
+  assert.equal(refundCalls(), 1);
+  assert.equal(logged.mock.callCount(), 1);
+  assert.equal((await order()).refundError, 'Service unavailable');
+  assert.equal((await order()).refundRequestedAt, null);
+
+  assert.equal(await retryRefunds(paystackClient()), 0);
+  assert.equal(refundCalls(), 1, 'waits before trying again');
+
+  ctx.api.setRefundError(null);
+  // Two servers sweeping at once send it only once.
+  const at = inMinutes(3);
+  const accepted = await Promise.all([retryRefunds(paystackClient(), at), retryRefunds(paystackClient(), at)]);
+  assert.equal(accepted[0] + accepted[1], 1);
+  assert.equal(refundCalls(), 2);
+  assert.ok((await order()).refundRequestedAt);
+  assert.equal((await order()).refundError, null);
+
+  await retryRefunds(paystackClient(), inMinutes(60 * 24));
+  assert.equal(refundCalls(), 2);
+});
+
+test('a retry that finds the money already refunded counts as done', async () => {
+  ctx.api.setRefundError('Service unavailable');
+  const order = await latePaymentForSoldOutTier();
+  ctx.api.setRefundError('Transaction has been fully reversed');
+  assert.equal(await retryRefunds(paystackClient(), inMinutes(3)), 1);
+  assert.ok((await order()).refundRequestedAt);
+});
+
+test('a refund Paystack accepts but cannot complete is logged and saved on the order', async (t) => {
+  const logged = t.mock.method(logger, 'error', () => {});
+  const order = await latePaymentForSoldOutTier();
+  const { reference } = await order();
+  const hook = await signedWebhook(ctx.app, JSON.stringify({ event: 'refund.failed', data: { status: 'failed', transaction_reference: reference } }));
+  assert.equal(hook.body.outcome, 'refund_failed');
+  assert.equal(logged.mock.callCount(), 1);
+  assert.match((await order()).refundError, /could not complete/);
 });
 
 test('if Paystack is down, the held seats are released straight away', async () => {

@@ -69,6 +69,11 @@ const Order = model(
       holdExpiresAt: { type: Date, required: true, index: true },
       checkoutUrl: { type: String, default: null },
       paidAt: { type: Date, default: null },
+      // Only for refund_due orders. nextRefundAt is when to (re)try; it is cleared once Paystack accepts the refund.
+      refundAttempts: { type: Number, default: 0 },
+      nextRefundAt: { type: Date, default: null, index: true },
+      refundRequestedAt: { type: Date, default: null },
+      refundError: { type: String, default: null },
     },
     { timestamps: true }
   )

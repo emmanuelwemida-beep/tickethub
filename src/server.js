@@ -2,7 +2,8 @@ const config = require('./config');
 const { logger } = require('./logger');
 const { connectDB, disconnectDB } = require('./db');
 const { createApp } = require('./app');
-const { releaseExpiredHolds } = require('./services/orders');
+const { createPaystack } = require('./services/paystack');
+const { releaseExpiredHolds, retryRefunds } = require('./services/orders');
 
 // Fail fast with a clear message instead of crashing later on a missing setting.
 const REQUIRED = ["MONGODB_URI", "JWT_SECRET"];
@@ -13,12 +14,14 @@ async function main() {
 
   await connectDB(config.mongoUri);
   logger.info('Connected to MongoDB');
-  const server = createApp().listen(config.port, () => logger.info({ port: config.port }, 'TicketHub listening'));
-  // Seats held by buyers who never paid go back on sale.
+  const paystack = createPaystack(config.paystack);
+  const server = createApp({ paystack }).listen(config.port, () => logger.info({ port: config.port }, 'TicketHub listening'));
+  // Seats held by buyers who never paid go back on sale, and refunds that failed are tried again.
   const timer = setInterval(() => {
     releaseExpiredHolds()
       .then((n) => n && logger.info({ seats: n }, 'Released seats from expired holds'))
       .catch((err) => logger.error({ err }, 'Hold sweep failed'));
+    retryRefunds(paystack).catch((err) => logger.error({ err }, 'Refund retry failed'));
   }, config.sweepIntervalMs);
 
   let closing = false;

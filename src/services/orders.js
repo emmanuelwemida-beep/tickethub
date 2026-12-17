@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const config = require('../config');
+const { logger } = require('../logger');
 const { Event, TicketTier, Order, Ticket, WebhookEvent } = require('../models');
 const { HttpError, conflict, notFound, unauthorized, badRequest } = require('../errors');
 const { randomId } = require('../crypto');
@@ -56,7 +57,8 @@ async function placeOrder({ eventId, input, paystack }) {
       amount: order.amount,
       currency: order.currency,
       email: order.email,
-      callbackUrl: `${config.publicBaseUrl}/api/orders/${order.reference}`,
+      // The order page needs the buyer's email as well as the reference.
+      callbackUrl: `${config.publicBaseUrl}/api/orders/${order.reference}?email=${encodeURIComponent(order.email)}`,
       metadata: { event: event.title, tier: tier.name, quantity: order.quantity },
     });
     await order.save();
@@ -108,6 +110,57 @@ async function releaseExpiredHolds(now = new Date()) {
   return released;
 }
 
+/** Waits 2, 4, 8... minutes between refund attempts, up to 6 hours. */
+const refundRetryDelayMs = (attempts) => Math.min(2 ** attempts, 360) * 60 * 1000;
+
+/**
+ * Asks Paystack to refund a refund_due order. If that fails, the error is logged and saved on the
+ * order, and retryRefunds tries again later. Returns true once Paystack has accepted the refund.
+ */
+async function requestRefund(order, paystack, now = new Date()) {
+  const attempts = order.refundAttempts + 1;
+  // Claiming the attempt first means two servers never send the same refund at the same time.
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, status: 'refund_due', nextRefundAt: { $lte: now }, refundAttempts: order.refundAttempts },
+    { $set: { refundAttempts: attempts, nextRefundAt: new Date(now.getTime() + refundRetryDelayMs(attempts)) } },
+    { new: true }
+  );
+  if (!claimed) return false;
+
+  const { reference, nextRefundAt } = claimed;
+  try {
+    await paystack.refund(reference);
+  } catch (err) {
+    // An earlier attempt may have reached Paystack even though its answer never reached us.
+    const alreadyRefunded = /fully reversed/i.test(err.message);
+    if (!alreadyRefunded) {
+      logger.error({ err, reference, attempts, nextRefundAt }, 'Refund failed, will retry');
+      await Order.updateOne({ _id: order._id }, { $set: { refundError: err.message } });
+      return false;
+    }
+  }
+  await Order.updateOne({ _id: order._id }, { $set: { refundRequestedAt: new Date(), nextRefundAt: null, refundError: null } });
+  logger.info({ reference, attempts }, 'Refund accepted by Paystack');
+  return true;
+}
+
+/** Retries every refund that is due another attempt. The server runs this on a timer. */
+async function retryRefunds(paystack, now = new Date()) {
+  const due = await Order.find({ status: 'refund_due', nextRefundAt: { $lte: now } });
+  let accepted = 0;
+  for (const order of due) {
+    if (await requestRefund(order, paystack, now)) accepted += 1;
+  }
+  return accepted;
+}
+
+/** Paystack accepted a refund but couldn't complete it. It needs a person, so make it visible. */
+async function recordFailedRefund(reference) {
+  logger.error({ reference }, 'Paystack could not complete a refund: refund this buyer by hand');
+  await Order.updateOne({ reference, status: 'refund_due' }, { $set: { refundError: 'Paystack could not complete the refund.' } });
+  return { outcome: 'refund_failed' };
+}
+
 /**
  * Paystack's charge.success webhook. A payment that arrives after its hold expired still gets
  * its tickets if seats are left; otherwise the order is marked refund_due and refunded.
@@ -120,6 +173,7 @@ async function handlePaystackWebhook(rawBody, signature, paystack) {
   } catch {
     throw badRequest('The webhook body is not valid JSON.');
   }
+  if (event.event === 'refund.failed') return recordFailedRefund(String(event.data?.transaction_reference));
   if (event.event !== 'charge.success') return { outcome: 'ignored' };
 
   const data = event.data || {};
@@ -145,8 +199,9 @@ async function handlePaystackWebhook(rawBody, signature, paystack) {
         await confirm(order, { from: ['expired', 'cancelled'] });
         return { outcome: 'paid_late' };
       }
-      await Order.updateOne({ _id: order._id }, { $set: { status: 'refund_due' } });
-      await paystack.refund(order.reference).catch(() => {}); // stays refund_due for a human if this fails
+      const now = new Date();
+      const due = await Order.findOneAndUpdate({ _id: order._id }, { $set: { status: 'refund_due', refundAttempts: 0, nextRefundAt: now } }, { new: true });
+      await requestRefund(due, paystack, now);
       return { outcome: 'refund_due' };
     }
     return { outcome: 'already_paid' };
@@ -174,4 +229,4 @@ async function checkIn({ event, code, organizer }) {
   throw conflict('ticket_void', 'This ticket has been cancelled.');
 }
 
-module.exports = { placeOrder, confirm, releaseExpiredHolds, handlePaystackWebhook, checkIn, ticketCode };
+module.exports = { placeOrder, confirm, releaseExpiredHolds, retryRefunds, handlePaystackWebhook, checkIn, ticketCode };

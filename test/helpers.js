@@ -11,6 +11,7 @@ const SECRET = 'sk_test_tickethub';
 function fakePaystackApi() {
   const calls = [];
   let failInit = false;
+  let refundError = null;
   const fetch = async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : {};
     calls.push({ url, body });
@@ -18,10 +19,11 @@ function fakePaystackApi() {
       if (failInit) return new Response(JSON.stringify({ status: false, message: 'Service unavailable' }), { status: 503 });
       return Response.json({ status: true, data: { authorization_url: `https://checkout.paystack.com/${body.reference}`, reference: body.reference } });
     }
+    if (url.endsWith('/refund') && refundError) return new Response(JSON.stringify({ status: false, message: refundError }), { status: 400 });
     if (url.endsWith('/refund')) return Response.json({ status: true, data: { id: 1, status: 'pending' } });
     return new Response('{}', { status: 404 });
   };
-  return { fetch, calls, setFailInit: (v) => (failInit = v) };
+  return { fetch, calls, setFailInit: (v) => (failInit = v), setRefundError: (v) => (refundError = v) };
 }
 
 function setup() {
@@ -67,8 +69,12 @@ function paystackWebhook(app, order, overrides = {}) {
     event: 'charge.success',
     data: { id: Math.floor(Math.random() * 1e9), reference: order.reference, status: 'success', amount: order.amount, currency: order.currency, ...overrides },
   });
+  return signedWebhook(app, raw);
+}
+
+function signedWebhook(app, raw) {
   const signature = crypto.createHmac('sha512', SECRET).update(raw).digest('hex');
   return request(app).post('/webhooks/paystack').set('content-type', 'application/json').set('x-paystack-signature', signature).send(raw);
 }
 
-module.exports = { request, setup, organizer, publishedEvent, buy, paystackWebhook, inDays };
+module.exports = { request, setup, organizer, publishedEvent, buy, paystackWebhook, signedWebhook, inDays };

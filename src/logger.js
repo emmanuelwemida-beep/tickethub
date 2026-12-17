@@ -37,7 +37,8 @@ const httpLogger = pinoHttp({
   autoLogging: { ignore: (req) => req.url === '/health' },
   // One short line per request: id, method, path, status and time. Headers and bodies stay out of the logs.
   serializers: {
-    req: (req) => ({ id: req.id, method: req.method, url: req.url }),
+    // Buyers' emails are in order links, so they are masked.
+    req: (req) => ({ id: req.id, method: req.method, url: req.url.replace(/([?&]email=)[^&]*/gi, '$1[redacted]') }),
     res: (res) => ({ statusCode: res.statusCode }),
   },
 });

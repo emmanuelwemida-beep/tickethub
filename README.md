@@ -16,7 +16,7 @@ TicketHub handles each of these:
 |---|---|
 | Two buyers for the last seat | Seats are taken with one atomic, conditional database update. `available` can never go below zero. |
 | Abandoned checkouts | Seats are held for 10 minutes while the buyer pays, then a sweeper puts them back on sale. |
-| Payment after the hold ran out | If seats are still left, the buyer gets their tickets; if the event sold out meanwhile, the order is marked `refund_due` and refunded automatically. |
+| Payment after the hold ran out | If seats are still left, the buyer gets their tickets; if the event sold out meanwhile, the order is marked `refund_due` and refunded automatically. If the refund request fails, it is logged and retried until Paystack accepts it. |
 | Fake "I paid" claims | Tickets are issued only from Paystack's signed webhook, and only for the exact amount. |
 | The same webhook twice | Each event is stored once; tickets are unique per seat, so nothing is issued twice. |
 | Screenshot sharing | Check-in marks a ticket used in one atomic step; the second scan says when it was first used. |
@@ -109,7 +109,7 @@ Errors always look like `{ "error": { "code": "sold_out", "message": "Only 2 Reg
 npm test
 ```
 
-19 integration tests against a throwaway in-memory MongoDB and a fake Paystack, including **100 simultaneous buyers for 10 seats** (exactly 10 succeed), hold expiry, late payments, duplicate and forged webhooks, one-time check-in and stats.
+23 integration tests against a throwaway in-memory MongoDB and a fake Paystack, including **100 simultaneous buyers for 10 seats** (exactly 10 succeed), hold expiry, late payments, refund retries, duplicate and forged webhooks, one-time check-in and stats.
 
 ## Run with Docker
 
@@ -136,7 +136,7 @@ The image installs production dependencies only, runs as a non-root user and has
 ```
 src/
   app.js                Express app; raw-body Paystack webhook route
-  server.js             Starts the server and the expired-hold sweeper
+  server.js             Starts the server, the expired-hold sweeper and refund retries
   routes.js             Endpoints and validation
   services/orders.js    Seat holds, confirmation, ticket issuing, late payments, check-in
   services/paystack.js  Paystack client and signature check
